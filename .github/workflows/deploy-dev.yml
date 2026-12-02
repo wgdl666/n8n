@@ -78,7 +78,13 @@ jobs:
         run: |
           set -euo pipefail
           export N8N_TAGS="$IMAGE:$GITHUB_SHA" PLATFORMS=linux/amd64
+          # Use the upstream GHCR images with the same pinned digests.
+          pins=$(docker buildx bake -f docker/docker-bake.hcl n8n --print | jq -ce '.target.n8n.args')
+          builder=$(jq -er '.BUILDER_IMAGE | sub("^n8nio/"; "ghcr.io/n8n-io/")' <<< "$pins")
+          runtime=$(jq -er '.RUNTIME_IMAGE | sub("^n8nio/"; "ghcr.io/n8n-io/")' <<< "$pins")
           docker buildx bake -f docker/docker-bake.hcl n8n --load --provenance=false --sbom=false \
+            --set "n8n.args.BUILDER_IMAGE=$builder" \
+            --set "n8n.args.RUNTIME_IMAGE=$runtime" \
             --set "n8n.labels.org.opencontainers.image.revision=$GITHUB_SHA" \
             --set "n8n.labels.org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           test "$(docker run --rm "$N8N_TAGS" --version | tail -n 1)" = "$N8N_VERSION"
