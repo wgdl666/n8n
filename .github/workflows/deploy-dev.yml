@@ -1,0 +1,156 @@
+name: Deploy ACK Dev
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ack-dev-deploy-n8n
+  cancel-in-progress: false
+
+env:
+  ACR_INSTANCE: ${{ vars.WG_DEV_ACR_INSTANCE_ID }}
+  ACR_REPO: ${{ vars.WG_DEV_N8N_ACR_REPO_ID }}
+  IMAGE: ${{ vars.WG_DEV_ACR_REGISTRY }}/wg/n8n
+  ACK_CLUSTER: ${{ vars.WG_DEV_ACK_CLUSTER_ID }}
+
+jobs:
+  deploy:
+    if: github.repository == 'wgdl666/n8n' && github.ref == 'refs/heads/dev'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check release inputs
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ACR_INSTANCE:?}" "${ACR_REPO:?}" "${ACK_CLUSTER:?}"
+          test -n "${IMAGE%%/*}"
+          tag=$(aliyun cr GetRepoTag --region cn-shenzhen --InstanceId "$ACR_INSTANCE" \
+            --RepoId "$ACR_REPO" --Tag "$GITHUB_SHA")
+          code=$(jq -er .Code <<< "$tag")
+          case "$code" in
+            IMAGE_NOT_EXIST) echo 'build=true' >> "$GITHUB_OUTPUT" ;;
+            success) jq -e '(.Digest // "") | test("^(sha256:)?[a-f0-9]{64}$")' <<< "$tag" >/dev/null ;;
+            *) echo "GetRepoTag failed: $code" >&2; exit 1 ;;
+          esac
+          echo "node=$(sed -nE 's/^variable "NODE_VERSION" \{ default = "([^"]+)" \}$/\1/p' docker/docker-bake.hcl)" >> "$GITHUB_OUTPUT"
+          echo "pnpm=$(jq -er '.packageManager | sub("^pnpm@"; "")' package.json)" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -er .version packages/cli/package.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        if: steps.release.outputs.build == 'true'
+        with:
+          node-version: ${{ steps.release.outputs.node }}
+
+      - uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        if: steps.release.outputs.build == 'true'
+        with:
+          install: false
+          version: ${{ steps.release.outputs.pnpm }}
+
+      - name: Build n8n from source
+        if: steps.release.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          log="$RUNNER_TEMP/n8n-build.log"
+          if ! pnpm build:n8n > "$log" 2>&1; then
+            tail -n 80 "$log"
+            exit 1
+          fi
+
+      - name: Build and publish the ACR image
+        if: steps.release.outputs.build == 'true'
+        shell: bash
+        env:
+          N8N_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          export N8N_TAGS="$IMAGE:$GITHUB_SHA" PLATFORMS=linux/amd64
+          docker buildx bake -f docker/docker-bake.hcl n8n --load --provenance=false --sbom=false \
+            --set "n8n.labels.org.opencontainers.image.revision=$GITHUB_SHA" \
+            --set "n8n.labels.org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          test "$(docker run --rm "$N8N_TAGS" --version | tail -n 1)" = "$N8N_VERSION"
+
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/n8n-acr.XXXXXX")
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          token=$(aliyun cr GetAuthorizationToken --region cn-shenzhen --InstanceId "$ACR_INSTANCE" \
+            | jq -er .AuthorizationToken)
+          echo "::add-mask::$token"
+          printf '%s' "$token" | docker login "${IMAGE%%/*}" -u cr_temp_user --password-stdin
+          docker push "$N8N_TAGS"
+
+      - name: Deploy and verify ACK
+        shell: bash
+        env:
+          N8N_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..10}; do
+            tag=$(aliyun cr GetRepoTag --region cn-shenzhen --InstanceId "$ACR_INSTANCE" \
+              --RepoId "$ACR_REPO" --Tag "$GITHUB_SHA")
+            digest=$(jq -r '(.Digest // "") | sub("^sha256:"; "")' <<< "$tag")
+            if [[ "$digest" =~ ^[a-f0-9]{64}$ ]]; then break; fi
+            test "$(jq -r .Code <<< "$tag")" = 'IMAGE_NOT_EXIST'
+            sleep 3
+          done
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          target="$IMAGE@sha256:$digest"
+
+          # A queued run must not deploy an older dev commit.
+          latest=$(git ls-remote origin refs/heads/dev | cut -f1)
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo 'Dev moved to a newer commit. Skip this deployment.'
+            exit 0
+          fi
+
+          umask 077
+          kube_dir=$(mktemp -d "$RUNNER_TEMP/n8n-ack.XXXXXX")
+          trap 'rm -rf "$kube_dir"' EXIT
+          export KUBECONFIG="$kube_dir/config"
+          aliyun cs GET "/k8s/$ACK_CLUSTER/user_config" --region cn-shenzhen --TemporaryDurationMinutes 15 \
+            | jq -er .config > "$KUBECONFIG"
+
+          # The sample binary and image live on the same claim as the editor database.
+          trial_start=$(cat <<'SH'
+          trial=/home/node/.n8n/wg-garment-trial
+          if [ -x "$trial/garment-bridge-editable" ]; then
+            nohup "$trial/garment-bridge-editable" "$trial/model-spec.json" "$trial/photo.jpg" \
+              >/tmp/wg-garment-trial.log 2>&1 </dev/null &
+          fi
+          SH
+          )
+          patch=$(jq -cn --arg image "$target" --arg sha "$GITHUB_SHA" \
+            --arg version "$N8N_VERSION" --arg start "$trial_start" '{
+              spec: {template: {
+                metadata: {
+                  annotations: {"wgdl.tech/source-revision": $sha},
+                  labels: {"app.kubernetes.io/version": $version}
+                },
+                spec: {containers: [{name: "n8n", image: $image,
+                  lifecycle: {postStart: {exec: {command: ["/bin/sh", "-ec", $start]}}}}]}
+              }}
+            }')
+          kubectl -n n8n patch statefulset n8n --type=strategic -p "$patch"
+          kubectl -n n8n rollout status statefulset/n8n --timeout=5m
+          kubectl -n n8n get pod n8n-0 -o json | jq -e --arg suffix "@sha256:$digest" '
+            .status.containerStatuses[] | select(.name == "n8n") |
+            .ready and (.imageID | endswith($suffix))' >/dev/null
+          kubectl -n n8n get endpointslice -l kubernetes.io/service-name=n8n -o json | jq -e '
+            any(.items[].endpoints[]; .conditions.ready == true)' >/dev/null
+          kubectl -n n8n exec pod/n8n-0 -- node -e '
+            fetch("http://127.0.0.1:5678/healthz/readiness", {signal: AbortSignal.timeout(5000)})
+              .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); });'
+          printf 'Dev commit `%s`\n\nACK image digest `sha256:%s`\n' "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
